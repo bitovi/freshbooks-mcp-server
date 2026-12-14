@@ -490,8 +490,38 @@ export class FreshBooksClient {
     return data.time_entry;
   }
 
+  private projectClientIds = new Map<number, number | null>();
+
+  /**
+   * The client a project bills to.
+   *
+   * Reads it from the project when the role allows that. Employee roles get 403 on
+   * project reads, so it then recovers the client from the user's own earlier entries
+   * on the same project — invoiced entries carry the client even when the project
+   * itself is unreadable. Without this, entries are created with a null client and
+   * FreshBooks shows them as internal time until they are invoiced.
+   *
+   * Cached per project for the life of the process, including failures, so a batch of
+   * creates does not repeat a lookup that cannot succeed.
+   */
+  async resolveProjectClientId(projectId: number): Promise<number | undefined> {
+    const cached = this.projectClientIds.get(projectId);
+    if (cached !== undefined) return cached ?? undefined;
+
+    const project = await this.getProject(projectId).catch(() => null);
+    let clientId: number | null = project?.client_id ?? null;
+
+    if (clientId === null) {
+      const prior = await this.listTimeEntries({ project_id: projectId, per_page: 100 }).catch(() => null);
+      clientId = prior?.time_entries?.find((e) => e.client_id)?.client_id ?? null;
+    }
+
+    this.projectClientIds.set(projectId, clientId);
+    return clientId ?? undefined;
+  }
+
   async createTimeEntry(body: {
-    project_id: number;
+    project_id?: number;
     duration: number;
     started_at: string;
     note?: string;
@@ -516,6 +546,7 @@ export class FreshBooksClient {
     note?: string;
     service_id?: number;
     task_id?: number;
+    client_id?: number;
     is_logged?: boolean;
     billable?: boolean;
   }): Promise<FreshBooksTimeEntry> {
@@ -530,7 +561,7 @@ export class FreshBooksClient {
       task_id: body.task_id !== undefined ? body.task_id : existing.task_id,
       is_logged: body.is_logged ?? existing.is_logged,
       billable: body.billable ?? existing.billable,
-      client_id: existing.client_id,
+      client_id: body.client_id ?? existing.client_id,
     };
     const { data } = await this.http.put(
       `/timetracking/business/${this.businessId}/time_entries/${timeEntryId}`,

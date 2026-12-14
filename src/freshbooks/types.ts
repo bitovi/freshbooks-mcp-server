@@ -195,7 +195,7 @@ export interface ProjectListResponse {
 export interface FreshBooksTimeEntry {
   id: number;
   identity_id: number;
-  project_id: number;
+  project_id: number | null;
   task_id: number | null;
   service_id: number | null;
   client_id: number | null;
