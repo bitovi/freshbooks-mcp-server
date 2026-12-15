@@ -490,33 +490,56 @@ export class FreshBooksClient {
     return data.time_entry;
   }
 
-  private projectClientIds = new Map<number, number | null>();
+  private projectClientIds = new Map<number, number>();
+
+  /** Record a project's client, so callers that already know it spare later creates the lookup. */
+  rememberProjectClient(projectId: number, clientId: number): void {
+    this.projectClientIds.set(projectId, clientId);
+  }
 
   /**
    * The client a project bills to.
    *
-   * Reads it from the project when the role allows that. Employee roles get 403 on
+   * Reads it from the project where the role allows that. Employee roles get 403 on
    * project reads, so it then recovers the client from the user's own earlier entries
    * on the same project — invoiced entries carry the client even when the project
    * itself is unreadable. Without this, entries are created with a null client and
    * FreshBooks shows them as internal time until they are invoiced.
    *
-   * Cached per project for the life of the process, including failures, so a batch of
-   * creates does not repeat a lookup that cannot succeed.
+   * Only the 403 falls through to that history search; anything else (429, 5xx, a
+   * network blip) throws, so a transient failure cannot quietly strip the client off
+   * every later entry.
+   *
+   * Only resolved clients are cached. A project that cannot be resolved yet may become
+   * resolvable later — once one of its entries is invoiced, or once a caller supplies
+   * the client — so caching the miss would outlive the condition that caused it.
    */
   async resolveProjectClientId(projectId: number): Promise<number | undefined> {
     const cached = this.projectClientIds.get(projectId);
-    if (cached !== undefined) return cached ?? undefined;
+    if (cached !== undefined) return cached;
 
-    const project = await this.getProject(projectId).catch(() => null);
+    const project = await this.getProject(projectId).catch((err) => {
+      if (axios.isAxiosError(err) && err.response?.status === 403) return null;
+      throw err;
+    });
+
     let clientId: number | null = project?.client_id ?? null;
 
     if (clientId === null) {
-      const prior = await this.listTimeEntries({ project_id: projectId, per_page: 100 }).catch(() => null);
-      clientId = prior?.time_entries?.find((e) => e.client_id)?.client_id ?? null;
+      // Page through the project's history: the newest entries are often still
+      // unbilled and clientless, while an older invoiced one carries the client.
+      for (let page = 1; ; page++) {
+        const res = await this.listTimeEntries({ project_id: projectId, per_page: 100, page });
+        const withClient = res.time_entries?.find((e) => e.client_id);
+        if (withClient?.client_id) {
+          clientId = withClient.client_id;
+          break;
+        }
+        if (page >= (res.pages ?? 1)) break;
+      }
     }
 
-    this.projectClientIds.set(projectId, clientId);
+    if (clientId !== null) this.projectClientIds.set(projectId, clientId);
     return clientId ?? undefined;
   }
 

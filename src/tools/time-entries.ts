@@ -56,6 +56,26 @@ export function registerTimeEntryTools(server: McpServer, getClient: () => Fresh
     },
     async ({ project_id, duration, started_at, note, service_id, task_id, client_id, billable, is_logged }) => {
       const client = getClient();
+
+      // Project-less internal time has no client by design; a project entry always
+      // needs one, or FreshBooks files it as internal time against this business.
+      let resolvedClientId: number | undefined;
+      if (project_id) {
+        if (client_id) {
+          client.rememberProjectClient(project_id, client_id);
+          resolvedClientId = client_id;
+        } else {
+          resolvedClientId = await client.resolveProjectClientId(project_id);
+          if (resolvedClientId === undefined) {
+            throw new Error(
+              `Could not resolve the client for project ${project_id}: this account cannot read the project, ` +
+              `and no earlier time entry on it carries a client yet. Pass client_id to log against this project. ` +
+              `Creating the entry without one would file it as internal time.`
+            );
+          }
+        }
+      }
+
       const entry = await client.createTimeEntry({
         project_id,
         duration,
@@ -65,7 +85,7 @@ export function registerTimeEntryTools(server: McpServer, getClient: () => Fresh
         task_id,
         billable,
         is_logged: is_logged ?? true,
-        client_id: client_id ?? (project_id ? await client.resolveProjectClientId(project_id) : undefined),
+        client_id: resolvedClientId,
       });
       return {
         content: [{ type: 'text', text: JSON.stringify(entry, null, 2) }],
