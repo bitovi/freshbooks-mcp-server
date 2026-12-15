@@ -195,7 +195,7 @@ export interface ProjectListResponse {
 export interface FreshBooksTimeEntry {
   id: number;
   identity_id: number;
-  project_id: number;
+  project_id: number | null;
   task_id: number | null;
   service_id: number | null;
   client_id: number | null;
@@ -210,12 +210,19 @@ export interface FreshBooksTimeEntry {
   active: boolean;
 }
 
+/**
+ * The time-tracking endpoints nest pagination under `meta`, unlike the flat shape the
+ * other list types in this file declare. Verified against a live response:
+ * `{ meta: { total, page, pages, per_page }, time_entries: [...] }`.
+ */
 export interface TimeEntryListResponse {
+  meta: {
+    total: number;
+    per_page: number;
+    page: number;
+    pages: number;
+  };
   time_entries: FreshBooksTimeEntry[];
-  total: number;
-  per_page: number;
-  page: number;
-  pages: number;
 }
 
 // ── Items ─────────────────────────────────────────────────────────────────────
