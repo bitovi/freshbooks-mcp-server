@@ -560,7 +560,7 @@ export class FreshBooksClient {
         this.projectClientIds.set(projectId, withClient.client_id);
         return { status: 'resolved', clientId: withClient.client_id };
       }
-      if (page >= (res.pages ?? 1)) break;
+      if (page >= (res.meta?.pages ?? 1)) break;
     }
 
     return { status: 'unknown' };
