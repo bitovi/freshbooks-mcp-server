@@ -37,6 +37,12 @@ function buildParams(obj: Record<string, unknown>): Record<string, string> {
 
 // ── FreshBooks API client ─────────────────────────────────────────────────────
 
+/** Outcome of looking up the client a project bills to. See resolveProjectClient. */
+export type ProjectClientResolution =
+  | { status: 'resolved'; clientId: number }
+  | { status: 'none' }
+  | { status: 'unknown' };
+
 export class FreshBooksClient {
   private http: AxiosInstance;
   accountId: string = '';
@@ -430,7 +436,12 @@ export class FreshBooksClient {
       `/projects/business/${this.businessId}/projects/${projectId}`,
       { project: body }
     );
-    return data.project;
+    const project: FreshBooksProject = data.project;
+    // This is the one call that can move a project to a different client, so a cached
+    // mapping may now bill time to the previous one. Refresh it from the response.
+    if (project?.client_id) this.rememberProjectClient(projectId, project.client_id);
+    else this.forgetProjectClient(projectId);
+    return project;
   }
 
   // ── Time Entries ─────────────────────────────────────────────────────────────
@@ -497,50 +508,62 @@ export class FreshBooksClient {
     this.projectClientIds.set(projectId, clientId);
   }
 
+  /** Drop a cached mapping, for when a project's client may have changed. */
+  forgetProjectClient(projectId: number): void {
+    this.projectClientIds.delete(projectId);
+  }
+
   /**
    * The client a project bills to.
    *
-   * Reads it from the project where the role allows that. Employee roles get 403 on
-   * project reads, so it then recovers the client from the user's own earlier entries
-   * on the same project — invoiced entries carry the client even when the project
-   * itself is unreadable. Without this, entries are created with a null client and
-   * FreshBooks shows them as internal time until they are invoiced.
+   * The three outcomes are deliberately distinct, because "this project has no client"
+   * and "I could not find out" call for opposite handling:
    *
-   * Only the 403 falls through to that history search; anything else (429, 5xx, a
-   * network blip) throws, so a transient failure cannot quietly strip the client off
-   * every later entry.
+   * - `resolved` — the client is known.
+   * - `none`     — the project was read and genuinely has no client. Internal projects
+   *                are legitimate, so time against them is correctly clientless.
+   * - `unknown`  — the project could not be read and its history taught us nothing.
+   *                Callers should refuse rather than guess, since a clientless entry on
+   *                a client project silently files as internal time.
    *
-   * Only resolved clients are cached. A project that cannot be resolved yet may become
-   * resolvable later — once one of its entries is invoiced, or once a caller supplies
-   * the client — so caching the miss would outlive the condition that caused it.
+   * Employee roles get 403 on project reads, hence the history search: invoiced entries
+   * carry the client even when the project itself is unreadable. Only the 403 falls
+   * through to it; anything else (429, 5xx, a network blip) throws, so a transient
+   * failure cannot quietly strip the client off every later entry.
+   *
+   * Only resolved clients are cached. A project that is `unknown` today may resolve
+   * tomorrow, once one of its entries is invoiced, so caching that would outlive the
+   * condition that caused it.
    */
-  async resolveProjectClientId(projectId: number): Promise<number | undefined> {
+  async resolveProjectClient(projectId: number): Promise<ProjectClientResolution> {
     const cached = this.projectClientIds.get(projectId);
-    if (cached !== undefined) return cached;
+    if (cached !== undefined) return { status: 'resolved', clientId: cached };
 
     const project = await this.getProject(projectId).catch((err) => {
       if (axios.isAxiosError(err) && err.response?.status === 403) return null;
       throw err;
     });
 
-    let clientId: number | null = project?.client_id ?? null;
-
-    if (clientId === null) {
-      // Page through the project's history: the newest entries are often still
-      // unbilled and clientless, while an older invoiced one carries the client.
-      for (let page = 1; ; page++) {
-        const res = await this.listTimeEntries({ project_id: projectId, per_page: 100, page });
-        const withClient = res.time_entries?.find((e) => e.client_id);
-        if (withClient?.client_id) {
-          clientId = withClient.client_id;
-          break;
-        }
-        if (page >= (res.pages ?? 1)) break;
-      }
+    if (project) {
+      // Readable, so its own client_id is authoritative — null included.
+      if (project.client_id === null) return { status: 'none' };
+      this.projectClientIds.set(projectId, project.client_id);
+      return { status: 'resolved', clientId: project.client_id };
     }
 
-    if (clientId !== null) this.projectClientIds.set(projectId, clientId);
-    return clientId ?? undefined;
+    // Unreadable. Page through the project's history: the newest entries are often
+    // still unbilled and clientless, while an older invoiced one carries the client.
+    for (let page = 1; ; page++) {
+      const res = await this.listTimeEntries({ project_id: projectId, per_page: 100, page });
+      const withClient = res.time_entries?.find((e) => e.client_id);
+      if (withClient?.client_id) {
+        this.projectClientIds.set(projectId, withClient.client_id);
+        return { status: 'resolved', clientId: withClient.client_id };
+      }
+      if (page >= (res.pages ?? 1)) break;
+    }
+
+    return { status: 'unknown' };
   }
 
   async createTimeEntry(body: {

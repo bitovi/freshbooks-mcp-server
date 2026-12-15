@@ -57,23 +57,21 @@ export function registerTimeEntryTools(server: McpServer, getClient: () => Fresh
     async ({ project_id, duration, started_at, note, service_id, task_id, client_id, billable, is_logged }) => {
       const client = getClient();
 
-      // Project-less internal time has no client by design; a project entry always
-      // needs one, or FreshBooks files it as internal time against this business.
-      let resolvedClientId: number | undefined;
-      if (project_id) {
-        if (client_id) {
-          client.rememberProjectClient(project_id, client_id);
-          resolvedClientId = client_id;
-        } else {
-          resolvedClientId = await client.resolveProjectClientId(project_id);
-          if (resolvedClientId === undefined) {
-            throw new Error(
-              `Could not resolve the client for project ${project_id}: this account cannot read the project, ` +
-              `and no earlier time entry on it carries a client yet. Pass client_id to log against this project. ` +
-              `Creating the entry without one would file it as internal time.`
-            );
-          }
+      // Project-less time has no client by design. A project entry usually needs one,
+      // or FreshBooks files it as internal time against this business — but a project
+      // that genuinely has no client is a legitimate case, not a failure to look it up.
+      let resolvedClientId = client_id;
+      if (project_id && !resolvedClientId) {
+        const resolution = await client.resolveProjectClient(project_id);
+        if (resolution.status === 'unknown') {
+          throw new Error(
+            `Could not resolve the client for project ${project_id}: this account cannot read the project, ` +
+            `and no earlier time entry on it carries a client yet. Pass client_id to log against this project. ` +
+            `Creating the entry without one would file it as internal time.`
+          );
         }
+        // 'none' leaves it undefined: the project really is clientless.
+        if (resolution.status === 'resolved') resolvedClientId = resolution.clientId;
       }
 
       const entry = await client.createTimeEntry({
@@ -87,6 +85,12 @@ export function registerTimeEntryTools(server: McpServer, getClient: () => Fresh
         is_logged: is_logged ?? true,
         client_id: resolvedClientId,
       });
+
+      // Seed from what the API accepted, never from what was merely requested: a
+      // rejected client_id must not become the cached answer for later entries.
+      if (entry.project_id && entry.client_id) {
+        client.rememberProjectClient(entry.project_id, entry.client_id);
+      }
       return {
         content: [{ type: 'text', text: JSON.stringify(entry, null, 2) }],
       };
